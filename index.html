@@ -30,6 +30,13 @@ button:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
 #heard{min-height:24px;font-size:15px;color:var(--mute);text-align:center;max-width:420px}
 #msg{font-size:14px;color:var(--acc);text-align:center;max-width:440px}
 .hint{font-size:14px;color:var(--mute);text-align:center}
+.mics{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center;font-size:14px;color:var(--mute)}
+select{font:inherit;font-size:16px;min-height:44px;max-width:min(80vw,360px);padding:0 10px;border-radius:10px;border:1px solid var(--track);background:var(--bg);color:var(--ink)}
+select:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.lvl{width:64px;height:8px;border-radius:4px;background:var(--track);overflow:hidden}
+#lvl{display:block;height:100%;width:0;background:var(--ok)}
+#micnote{max-width:440px}
+#micnote:empty,#msg:empty{display:none}
 @media(prefers-reduced-motion:reduce){#ring{transition:none}.ringing #time{animation:none}}
 </style>
 </head>
@@ -44,6 +51,12 @@ button:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
   <button id="bStart">시작</button>
   <button id="bEnd">끝</button>
 </div>
+<div class="mics">
+  <label for="dev">마이크</label>
+  <select id="dev" disabled><option>🎤 버튼을 누르면 마이크 목록이 떠</option></select>
+  <span class="lvl" aria-hidden="true"><span id="lvl"></span></span>
+</div>
+<div id="micnote" class="hint"></div>
 <div id="heard"></div>
 <div id="msg"></div>
 <div class="hint">“시작” → 1분 카운트다운<br>“끝” → 1:00으로 리셋 후 대기</div>
@@ -108,7 +121,143 @@ function handle(text,idx){
   if(cmd==='start'){ if($('dial').classList.contains('done')) reset(); start(); }
   else reset();
 }
-if(!SR){
+// ── 마이크 선택 ──
+// 'auto' = 새로 연결한 마이크로 바로 전환, 'default' = 시스템 기본 마이크, 그 밖 = 특정 마이크
+const md=navigator.mediaDevices;
+const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
+let devices=[], prevIds=null, pref=store.get('vt.mic')||'auto', autoTarget=store.get('vt.auto')||'default';
+let trackOK=store.get('vt.track')!=='0';   // 이 브라우저가 '음성 인식에 쓸 마이크 지정'을 지원하는지
+let trackFailed=false;                      // 지원한다고 해 놓고 실제로 안 되면, 이번엔 기본 마이크로
+let cur={sig:'',stream:null,track:null}, busy=false, again=false;
+let recOn=false, switching=false, needApply=false;
+const useTrack=()=>trackOK&&!trackFailed;
+const clean=l=>(l||'마이크').replace(/^(Default|Communications|기본값|커뮤니케이션)\s*-\s*/i,'').replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i,'');
+const has=id=>devices.some(d=>d.deviceId===id);
+const labelOf=id=>{const d=devices.find(d=>d.deviceId===id);return d?clean(d.label):''};
+const hasLabels=()=>devices.some(d=>d.label);
+function want(){
+  if(!useTrack()) return 'default';
+  const id=pref==='auto'?autoTarget:pref;
+  return has(id)?id:'default';
+}
+function renderSelect(){
+  const sel=$('dev'), note=$('micnote');
+  if(!hasLabels()){ sel.innerHTML=''; sel.add(new Option('🎤 버튼을 누르면 마이크 목록이 떠','')); sel.disabled=true; note.textContent=''; return; }
+  const def=labelOf('default');
+  sel.innerHTML='';
+  if(!useTrack()){
+    sel.add(new Option('시스템 기본 마이크'+(def?' ('+def+')':''),'default')); sel.disabled=true;
+    note.textContent='이 브라우저는 마이크를 직접 고를 수 없어서 시스템 기본 마이크를 써. 윈도우 소리 설정 → 입력에서 바꾸면 자동으로 따라가.';
+    return;
+  }
+  note.textContent='';
+  sel.add(new Option('자동 (지금: '+(labelOf(want())||def||'기본 마이크')+')','auto'));
+  sel.add(new Option('시스템 기본 마이크'+(def?' ('+def+')':''),'default'));
+  devices.filter(d=>d.deviceId!=='default').forEach(d=>sel.add(new Option(clean(d.label),d.deviceId)));
+  if(pref!=='auto'&&pref!=='default'&&!has(pref)) sel.add(new Option(clean(store.get('vt.micLabel')||'고른 마이크')+' (연결 끊김 — 지금은 기본 마이크)',pref));
+  sel.disabled=false; sel.value=pref;
+}
+async function refreshDevices(){
+  if(!md||!md.enumerateDevices) return;
+  let list=[];
+  try{ list=(await md.enumerateDevices()).filter(d=>d.kind==='audioinput'&&d.deviceId!=='communications'); }catch(e){}
+  devices=list;
+  if(hasLabels()){
+    // 브라우저가 마이크 ID를 새로 매기면, 저장해 둔 이름으로 다시 찾음
+    const relink=(id,key)=>{ const lab=store.get(key+'Label');
+      if(id&&id!=='auto'&&id!=='default'&&!has(id)&&lab){ const d=list.find(d=>d.label===lab); if(d){ store.set(key,d.deviceId); return d.deviceId; } }
+      return id; };
+    pref=relink(pref,'vt.mic'); autoTarget=relink(autoTarget,'vt.auto');
+    const ids=list.map(d=>d.deviceId).filter(id=>id&&id!=='default');
+    if(prevIds){
+      const added=list.filter(d=>d.deviceId&&d.deviceId!=='default'&&!prevIds.includes(d.deviceId));   // 새로 연결된 마이크
+      if(added.length){ const d=added[added.length-1]; autoTarget=d.deviceId; store.set('vt.auto',d.deviceId); store.set('vt.autoLabel',d.label); }
+    }
+    prevIds=ids;
+  }
+  renderSelect();
+}
+function detectTrack(){   // 비디오 트랙을 넣어 보면, 지원하는 브라우저는 곧바로 거절함
+  let ok=false;
+  try{
+    const v=document.createElement('canvas').captureStream().getVideoTracks()[0];
+    const r=new SR();
+    try{ r.start(v); try{r.abort();}catch(e){} }catch(e){ ok=true; }
+    v.stop();
+  }catch(e){}
+  trackOK=ok; store.set('vt.track',ok?'1':'0');
+}
+let an=null, msrc=null, raf=0, buf=null;
+function meterOn(stream){
+  try{
+    actx=actx||new AudioContext(); actx.resume();
+    if(!an){ an=actx.createAnalyser(); an.fftSize=512; buf=new Uint8Array(an.fftSize); }
+    if(msrc) msrc.disconnect();
+    msrc=actx.createMediaStreamSource(stream); msrc.connect(an);
+    cancelAnimationFrame(raf);
+    const loop=()=>{ an.getByteTimeDomainData(buf); let m=0; for(const v of buf) m=Math.max(m,Math.abs(v-128));
+      $('lvl').style.width=Math.min(100,m*1.6)+'%'; raf=requestAnimationFrame(loop); };
+    loop();
+  }catch(e){}
+}
+function micOff(){
+  cancelAnimationFrame(raf); $('lvl').style.width='0';
+  if(msrc){ msrc.disconnect(); msrc=null; }
+  if(cur.stream) cur.stream.getTracks().forEach(t=>t.stop());
+  cur={sig:'',stream:null,track:null};
+}
+function micError(e){
+  listening=false; setMic(); micOff(); try{rec.abort();}catch(x){}
+  $('msg').textContent=(e&&e.name==='NotAllowedError')
+    ?'마이크 권한이 막혀 있어. 주소창 왼쪽 자물쇠 아이콘에서 마이크를 “허용”으로 바꿔줘.'
+    :'마이크를 열 수 없어. 마이크 연결을 확인해줘.';
+}
+async function applyOnce(){
+  if(!listening) return;
+  const id=want(), sig=id+'|'+labelOf(id)+'|'+useTrack();
+  if(sig===cur.sig&&cur.track&&cur.track.readyState==='live'){ renderSelect(); return; }
+  micOff();
+  let s=null;
+  try{ s=await md.getUserMedia({audio:id==='default'?true:{deviceId:{exact:id}}}); }
+  catch(e){
+    if(id!=='default'){ try{ s=await md.getUserMedia({audio:true}); }catch(e2){ return micError(e2); } }
+    else return micError(e);
+  }
+  if(!listening){ s.getTracks().forEach(t=>t.stop()); return; }
+  cur={sig, stream:s, track:s.getAudioTracks()[0]};
+  cur.track.onended=()=>{ cur.sig=''; refreshDevices().then(applyMic); };   // 마이크가 빠지면 다른 마이크로
+  meterOn(s);
+  renderSelect();
+  restartRec();
+}
+async function applyMic(){
+  if(busy){ again=true; return; }
+  busy=true;
+  try{ do{ again=false; await applyOnce(); }while(again); }finally{ busy=false; }
+}
+function startRec(){
+  if(recOn||!listening) return;
+  if(useTrack()&&!(cur.track&&cur.track.readyState==='live')){ cur.sig=''; applyMic(); return; }   // 마이크가 닫혀 있으면 다시 열기
+  try{
+    if(useTrack()&&cur.track&&cur.track.readyState==='live') rec.start(cur.track); else rec.start();
+    recOn=true;
+  }catch(e){ try{ rec.start(); recOn=true; }catch(e2){} }
+}
+function restartRec(){
+  if(recOn){ switching=true; try{rec.abort();}catch(e){} } else startRec();
+}
+let dcTimer=null;
+if(md&&md.addEventListener) md.addEventListener('devicechange',()=>{
+  clearTimeout(dcTimer);
+  dcTimer=setTimeout(async()=>{ await refreshDevices(); if(listening) applyMic(); },600);
+});
+$('dev').onchange=e=>{
+  pref=e.target.value||'auto'; store.set('vt.mic',pref);
+  const d=devices.find(d=>d.deviceId===pref); if(d) store.set('vt.micLabel',d.label);
+  renderSelect(); if(listening) applyMic();
+};
+
+if(!SR||!md||!md.getUserMedia){
   $('mic').disabled=true;
   $('msg').textContent='이 브라우저는 음성 인식을 지원하지 않아. 엣지나 크롬에서 열어줘.';
 }else{
@@ -122,30 +271,45 @@ if(!SR){
     }
   };
   rec.onend=()=>{
+    recOn=false;
     if(!listening) return;
+    if(switching){ switching=false; fired={}; setTimeout(startRec,150); return; }   // 마이크 교체로 끊은 것
+    if(needApply){ needApply=false; fired={}; applyMic(); return; }
     quickFails=(Date.now()-startedAt<1500)?quickFails+1:0;
-    if(quickFails>=3){   // 곧바로 끊기는 일이 반복되면 무한 재시작을 멈춤
-      listening=false; setMic();
+    if(quickFails>=3){   // 곧바로 끊기는 일이 반복되면
+      quickFails=0;
+      if(useTrack()){ trackFailed=true; applyMic(); return; }   // 고른 마이크가 안 먹히면 기본 마이크로
+      listening=false; setMic(); micOff();
       $('msg').textContent='음성 인식이 계속 바로 끊겨. 🎤 버튼을 다시 눌러줘.';
       return;
     }
     fired={};
-    setTimeout(()=>{try{rec.start();}catch(e){}},300);
+    setTimeout(startRec,300);
   };
   rec.onerror=e=>{
+    if(e.error==='aborted') return;
+    if(useTrack()&&(e.error==='audio-capture'||e.error==='not-allowed'||e.error==='service-not-allowed')){
+      trackFailed=true; needApply=true; return;   // 기본 마이크로 다시 시도
+    }
     if(e.error==='not-allowed'||e.error==='service-not-allowed'){
-      listening=false; setMic();
-      $('msg').textContent='마이크 권한이 막혀 있어. 주소창 왼쪽 아이콘에서 마이크를 “허용”으로 바꿔줘.';
+      listening=false; setMic(); micOff();
+      $('msg').textContent='마이크 권한이 막혀 있어. 주소창 왼쪽 자물쇠 아이콘에서 마이크를 “허용”으로 바꿔줘.';
     }else if(e.error==='network'){
       $('msg').textContent='음성 인식은 인터넷 연결이 필요해.';
     }
   };
-  $('mic').onclick=()=>{
+  $('mic').onclick=async()=>{
     unlock();
-    listening=!listening; $('msg').textContent='';
-    if(listening){ fired={}; quickFails=0; try{rec.start();}catch(e){} } else { try{rec.stop();}catch(e){} }
-    setMic();
+    if(listening){ listening=false; setMic(); try{rec.abort();}catch(e){} micOff(); return; }
+    listening=true; setMic(); $('msg').textContent=''; fired={}; quickFails=0; trackFailed=false; needApply=false;
+    try{ const s=await md.getUserMedia({audio:true}); s.getTracks().forEach(t=>t.stop()); }   // 권한 확인 + 마이크 이름 받기
+    catch(e){ return micError(e); }
+    if(!listening) return;
+    detectTrack();
+    await refreshDevices();
+    applyMic();
   };
+  refreshDevices();   // 이미 허용한 적이 있으면 목록을 바로 보여 줌
 }
 render(DUR);
 }
