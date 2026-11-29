@@ -124,14 +124,17 @@ function handle(text,idx){
 // ── 마이크 선택 ──
 // 'auto' = 새로 연결한 마이크 → 이어폰·헤드셋 마이크 → 시스템 기본 순으로 자동 선택
 // 'default' = 시스템 기본 마이크, 그 밖 = 직접 고른 마이크
-// 엣지의 음성 인식은 서버가 30~50초마다 연결을 끊는다. 그리고 ① 이미 한 번 쓴 마이크 연결이나 ② 그 복사본을 넘기면 귀가 먹는다.
-// 그래서 세션마다 '막 연 마이크 연결'을 그대로 넘기고, 세션이 끝나면(또는 말소리는 들리는데 결과가 없으면) 마이크 연결과 인식기를 통째로 새로 만든다.
+// 2026-11-29 원준 버즈(블루투스)로 직접 비교한 결과:
+//  - 브라우저의 소리 보정(에코 제거·잡음 제거·자동 음량)을 켠 마이크를 넘기면 엣지가 못 알아듣는다 → 보정을 끄고 연다 (plain)
+//  - 오디오 처리기를 거쳐 넘기는 방식도 된다 → 예비 방식 (web)
+//  - 엣지 서버는 30~50초마다 연결을 끊고, 한 번 쓴 마이크 연결·복사본을 다시 쓰면 귀가 먹는다
+//    → 세션이 끝날 때마다 마이크 연결과 인식기를 통째로 새로 만든다
 const md=navigator.mediaDevices;
 const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
 let devices=[], prevIds=null, pref=store.get('vt.mic')||'auto', autoNew=null;
 let trackOK=store.get('vt.track')!=='0';   // 이 브라우저가 '인식에 쓸 마이크 지정'을 지원하는지
 let cur={sig:'',stream:null,track:null,used:false}, busy=false, again=false;
-let recOn=false, switching=false, sessN=0, sessRes=0, lastErr='', lastHeard=0, lastReset=0, quickEnds=0;
+let recOn=false, switching=false, recNodes=null, feedMode=store.get('vt.feed2')==='web'?'web':'plain', missCount=0, sessN=0, sessRes=0, lastErr='', lastHeard=0, lastReset=0, quickEnds=0;
 let an=null, msrc=null, raf=0, buf=null, floor=.01, vT=0, sT=0, inV=false, lastT=0, bursts=0;
 const clean=l=>(l||'마이크').replace(/^(Default|Communications|기본값|커뮤니케이션)\s*-\s*/i,'').replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i,'');
 const has=id=>devices.some(d=>d.deviceId===id);
@@ -220,7 +223,11 @@ function loop(){
   floor=rms<floor?floor*.9+rms*.1:floor*.998+rms*.002;
   if(rms>Math.max(.02,floor*3)){ vT+=dt; sT=0; if(vT>200) inV=true; }
   else{ sT+=dt; if(sT>300){ if(inV){ bursts++; inV=false; } vT=0; } }
-  if(listening&&recOn&&bursts>=2&&Date.now()-lastHeard>6000&&Date.now()-lastReset>8000) resetSession('말소리 '+bursts+'번, 결과 없음');
+  if(listening&&recOn&&bursts>=3&&Date.now()-lastHeard>8000&&Date.now()-lastReset>12000){
+    missCount++;
+    if(missCount>=2&&trackOK){ feedMode=feedMode==='plain'?'web':'plain'; missCount=0; log('방식 바꿈 → '+feedMode); }
+    resetSession('말소리 '+bursts+'번, 결과 없음');
+  }
 }
 function micOff(){
   cancelAnimationFrame(raf); raf=0; lastT=0; $('lvl').style.width='0';
@@ -240,9 +247,10 @@ async function applyOnce(){
   if(sig===cur.sig&&cur.track&&cur.track.readyState==='live'&&!cur.used){ renderSelect(); return; }
   micOff();
   let s=null;
-  try{ s=await md.getUserMedia({audio:id==='default'?true:{deviceId:{exact:id}}}); }
+  const plain={echoCancellation:false,noiseSuppression:false,autoGainControl:false};   // 소리 보정 끄기 (버즈 인식 문제 해결의 핵심)
+  try{ s=await md.getUserMedia({audio:id==='default'?plain:Object.assign({deviceId:{exact:id}},plain)}); }
   catch(e){
-    if(id!=='default'){ try{ s=await md.getUserMedia({audio:true}); }catch(e2){ return micError(e2); } }
+    if(id!=='default'){ try{ s=await md.getUserMedia({audio:plain}); }catch(e2){ return micError(e2); } }
     else return micError(e);
   }
   if(!listening){ s.getTracks().forEach(t=>t.stop()); return; }
@@ -260,7 +268,7 @@ async function applyMic(){
 function resetSession(why){   // 옵션을 바꿀 때와 똑같이: 마이크 연결 + 인식기를 통째로 새로
   if(!listening) return;
   lastReset=Date.now(); bursts=0;
-  log('새로 연결 — '+why+' / '+(labelOf(concrete(want()))||'기본'));
+  log('새로 연결 — '+why+' / '+(labelOf(concrete(want()))||'기본')+' / '+feedMode);
   cur.sig=''; applyMic();
 }
 function startRec(){
@@ -269,13 +277,23 @@ function startRec(){
   dropRec();
   rec=newRec(); sessN++; sessRes=0; lastErr=''; lastHeard=Date.now(); bursts=0;
   try{
-    if(trackOK){ cur.used=true; rec.start(cur.track); } else rec.start();   // 복사본이 아니라 막 연 연결 그대로
+    if(trackOK&&feedMode==='web'){   // 예비: 세션마다 새로 만든 오디오 처리기 통로
+      actx=actx||new AudioContext(); actx.resume();
+      const src=actx.createMediaStreamSource(cur.stream), dst=actx.createMediaStreamDestination(); src.connect(dst);
+      recNodes={src,dst}; cur.used=true; rec.start(dst.stream.getAudioTracks()[0]);
+    }
+    else if(trackOK){ cur.used=true; rec.start(cur.track); }   // 기본: 막 연 마이크 연결 그대로 (복사본 X)
+    else rec.start();
     recOn=true;
   }catch(e){ log('start 실패 '+e.name); try{ rec.start(); recOn=true; }catch(e2){} }
 }
 function dropRec(){
   const r=rec; rec=null; recOn=false;
   if(r){ try{r.abort();}catch(e){} }
+  dropNodes();
+}
+function dropNodes(){
+  if(recNodes){ try{ recNodes.src.disconnect(); recNodes.dst.stream.getTracks().forEach(t=>t.stop()); }catch(e){} recNodes=null; }
 }
 function newRec(){
   const r=new SR(); r.lang='ko-KR'; r.continuous=true; r.interimResults=true;
@@ -284,7 +302,8 @@ function newRec(){
     if(r!==rec) return;
     let any=false; for(let i=e.resultIndex;i<e.results.length;i++) if(e.results[i][0].transcript.trim()) any=true;
     if(!any) return;   // 조용할 때 오는 빈 결과는 무시
-    sessRes++; lastHeard=Date.now(); bursts=0; quickEnds=0;
+    sessRes++; lastHeard=Date.now(); bursts=0; quickEnds=0; missCount=0;
+    if(trackOK&&store.get('vt.feed2')!==feedMode) store.set('vt.feed2',feedMode);   // 되는 방식 기억
     if($('msg').textContent.startsWith('음성 인식은 인터넷')) $('msg').textContent='';
     for(let i=e.resultIndex;i<e.results.length;i++){
       const res=e.results[i], txt=res[0].transcript;
@@ -296,12 +315,12 @@ function newRec(){
   r.onerror=e=>{ if(r===rec&&e.error!=='aborted') lastErr=e.error; };
   r.onend=()=>{
     if(r!==rec) return;
-    recOn=false;
+    recOn=false; dropNodes();
     if(!listening) return;
     fired={};
     if(switching){ switching=false; setTimeout(startRec,150); return; }   // 새로 연결하려고 우리가 끊은 것
     const dur=Date.now()-startedAt;
-    log('세션 #'+sessN+' 끝 ('+Math.round(dur/1000)+'초, 결과 '+sessRes+'개'+(lastErr?', '+lastErr:'')+')');
+    log('세션 #'+sessN+' 끝 ('+Math.round(dur/1000)+'초, 결과 '+sessRes+'개'+(lastErr?', '+lastErr:'')+', '+feedMode+')');
     quickEnds=dur<1500?quickEnds+1:0;
     if(quickEnds>=3){   // 곧바로 끊기는 일이 반복되면
       if(lastErr==='not-allowed'||lastErr==='service-not-allowed'){
