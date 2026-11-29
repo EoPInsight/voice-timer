@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>음성 1분 타이머</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e9eaec,#141517);--ink:light-dark(#111,#f2f2f2);--mute:light-dark(#666,#9a9a9a);--track:light-dark(#d4d6da,#2a2c30);--acc:#ff4f00;--ok:#1a9e55}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:16px/1.5 Geist,system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px 16px;gap:22px}
+h1{font-size:20px;font-weight:500;margin:0;color:var(--mute)}
+.dial{position:relative;width:min(78vw,380px);aspect-ratio:1}
+.dial svg{width:100%;height:100%;transform:rotate(-90deg)}
+.dial circle{fill:none;stroke-width:14}
+#ring{stroke:var(--acc);stroke-linecap:round;transition:stroke-dashoffset .25s linear}
+.read{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+#time{font-size:clamp(56px,16vw,96px);font-weight:700;font-variant-numeric:tabular-nums;line-height:1}
+#state{margin-top:8px;font-size:17px;color:var(--mute)}
+.done #time{color:var(--acc)}
+.row{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+button{font:inherit;font-size:16px;min-height:48px;padding:0 22px;border-radius:12px;border:1px solid var(--track);background:transparent;color:var(--ink);cursor:pointer}
+button:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+#mic{background:var(--ink);color:var(--bg);border:0;font-weight:500}
+#mic.on{background:var(--ok);color:#fff}
+#heard{min-height:24px;font-size:15px;color:var(--mute);text-align:center;max-width:420px}
+#msg{font-size:14px;color:var(--acc);text-align:center;max-width:440px}
+.hint{font-size:14px;color:var(--mute);text-align:center}
+@media(prefers-reduced-motion:reduce){#ring{transition:none}}
+</style>
+</head>
+<body>
+<h1>음성 1분 타이머</h1>
+<div class="dial" id="dial">
+  <svg viewBox="0 0 200 200"><circle cx="100" cy="100" r="88" stroke="var(--track)"/><circle id="ring" cx="100" cy="100" r="88"/></svg>
+  <div class="read"><div id="time">1:00</div><div id="state">대기 중</div></div>
+</div>
+<div class="row">
+  <button id="mic">🎤 음성 인식 켜기</button>
+  <button id="bStart">시작</button>
+  <button id="bEnd">끝</button>
+</div>
+<div id="heard"></div>
+<div id="msg"></div>
+<div class="hint">“시작” → 1분 카운트다운<br>“끝” → 1:00으로 리셋 후 대기</div>
+<script>
+{
+const DUR=60, C=2*Math.PI*88;
+const $=id=>document.getElementById(id);
+const ring=$('ring'); ring.style.strokeDasharray=C;
+let endAt=0, running=false, tick=null, actx=null;
+
+function render(sec){
+  const s=Math.max(0,Math.ceil(sec));
+  $('time').textContent=Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+  ring.style.strokeDashoffset=C*(1-Math.max(0,sec)/DUR);
+}
+function beep(){
+  try{
+    actx=actx||new AudioContext();
+    [0,0.35,0.7].forEach(t=>{const o=actx.createOscillator(),g=actx.createGain();
+      o.frequency.value=880;o.connect(g);g.connect(actx.destination);
+      g.gain.setValueAtTime(.25,actx.currentTime+t);g.gain.exponentialRampToValueAtTime(.001,actx.currentTime+t+.3);
+      o.start(actx.currentTime+t);o.stop(actx.currentTime+t+.3);});
+  }catch(e){}
+}
+function unlock(){try{actx=actx||new AudioContext();actx.resume();}catch(e){}}
+function start(){
+  if(running) return;
+  running=true; endAt=Date.now()+DUR*1000;
+  $('dial').classList.remove('done'); $('state').textContent='진행 중';
+  clearInterval(tick);
+  tick=setInterval(()=>{
+    const left=(endAt-Date.now())/1000; render(left);
+    if(left<=0){clearInterval(tick);running=false;$('dial').classList.add('done');$('state').textContent='시간 종료 — “끝” 또는 “시작”';beep();}
+  },100);
+}
+function reset(){
+  clearInterval(tick); running=false;
+  $('dial').classList.remove('done'); $('state').textContent='대기 중'; render(DUR);
+}
+$('bStart').onclick=()=>{unlock();if(!running&&$('dial').classList.contains('done'))reset();start();};
+$('bEnd').onclick=reset;
+
+// 음성 인식
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let rec=null, listening=false, fired={}, last=0, startedAt=0, quickFails=0;
+function setMic(){
+  $('mic').classList.toggle('on',listening);
+  $('mic').textContent=listening?'🎤 듣는 중 (끄기)':'🎤 음성 인식 켜기';
+}
+function handle(text,idx){
+  const t=text.replace(/\s/g,'');
+  let cmd=null;
+  if(/끝|종료|스톱|stop/i.test(t)) cmd='end';
+  else if(/시작|스타트|start/i.test(t)) cmd='start';
+  if(!cmd) return;
+  if(fired[idx]===cmd) return;           // 같은 말 중복 처리 방지
+  if(Date.now()-last<700) return;
+  fired[idx]=cmd; last=Date.now();
+  if(cmd==='start'){ if($('dial').classList.contains('done')) reset(); start(); }
+  else reset();
+}
+if(!SR){
+  $('mic').disabled=true;
+  $('msg').textContent='이 브라우저는 음성 인식을 지원하지 않아. 엣지나 크롬에서 열어줘.';
+}else{
+  rec=new SR(); rec.lang='ko-KR'; rec.continuous=true; rec.interimResults=true;
+  rec.onstart=()=>{startedAt=Date.now();};
+  rec.onresult=e=>{
+    for(let i=e.resultIndex;i<e.results.length;i++){
+      const txt=e.results[i][0].transcript;
+      $('heard').textContent='들은 말: '+txt;
+      handle(txt,i);
+    }
+  };
+  rec.onend=()=>{
+    if(!listening) return;
+    quickFails=(Date.now()-startedAt<1500)?quickFails+1:0;
+    if(quickFails>=3){   // 곧바로 끊기는 일이 반복되면 무한 재시작을 멈춤
+      listening=false; setMic();
+      $('msg').textContent='음성 인식이 계속 바로 끊겨. 🎤 버튼을 다시 눌러줘.';
+      return;
+    }
+    fired={};
+    setTimeout(()=>{try{rec.start();}catch(e){}},300);
+  };
+  rec.onerror=e=>{
+    if(e.error==='not-allowed'||e.error==='service-not-allowed'){
+      listening=false; setMic();
+      $('msg').textContent='마이크 권한이 막혀 있어. 주소창 왼쪽 아이콘에서 마이크를 “허용”으로 바꿔줘.';
+    }else if(e.error==='network'){
+      $('msg').textContent='음성 인식은 인터넷 연결이 필요해.';
+    }
+  };
+  $('mic').onclick=()=>{
+    unlock();
+    listening=!listening; $('msg').textContent='';
+    if(listening){ fired={}; quickFails=0; try{rec.start();}catch(e){} } else { try{rec.stop();}catch(e){} }
+    setMic();
+  };
+}
+render(DUR);
+}
+</script>
+</body>
+</html>
