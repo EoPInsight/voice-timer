@@ -124,22 +124,22 @@ function handle(text,idx){
 // ── 마이크 선택 ──
 // 'auto' = 새로 연결한 마이크 → 이어폰·헤드셋 마이크 → 시스템 기본 순으로 자동 선택
 // 'default' = 시스템 기본 마이크, 그 밖 = 직접 고른 마이크
-// 인식기에 소리를 넘기는 방식(feed): web = 오디오 처리기를 한 번 거쳐 넘김 → raw = 마이크 그대로 → sys = 시스템 기본 마이크
+// 인식기에 소리를 넘기는 방식(feed): raw = 마이크 그대로 → web = 오디오 처리기를 한 번 거쳐 넘김 → sys = 시스템 기본 마이크
 const md=navigator.mediaDevices;
 const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
-const FEEDS=['web','raw','sys'];
+const FEEDS=['raw','web','sys'];
 let devices=[], prevIds=null, pref=store.get('vt.mic')||'auto', autoNew=null;
 let trackOK=store.get('vt.track')!=='0';   // 이 브라우저가 '인식에 쓸 마이크 지정'을 지원하는지
 let feed=firstFeed(), feedOK=false, feedT0=0, bursts=0, lastId=null;
 let cur={sig:'',stream:null,track:null}, busy=false, again=false;
-let recOn=false, switching=false, needNext=false;
+let recOn=false, switching=false, needNext=false, netErr=false, netQuick=0, recTrack=null;
 let an=null, msrc=null, dest=null, raf=0, buf=null, floor=.01, vT=0, sT=0, inV=false, lastT=0;
 const clean=l=>(l||'마이크').replace(/^(Default|Communications|기본값|커뮤니케이션)\s*-\s*/i,'').replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i,'');
 const has=id=>devices.some(d=>d.deviceId===id);
 const labelOf=id=>{const d=devices.find(d=>d.deviceId===id);return d?clean(d.label):''};
 const hasLabels=()=>devices.some(d=>d.label);
 const isHeadset=l=>/bluetooth|hands-?free|headset|헤드셋|수화기|buds|airpods/i.test(l||'');
-function firstFeed(){ if(!trackOK) return 'sys'; const f=store.get('vt.feed'); return (f==='web'||f==='raw')?f:'web'; }
+function firstFeed(){ if(!trackOK) return 'sys'; const f=store.get('vt.feed'); return (f==='web'||f==='raw')?f:'raw'; }
 function log(s){ try{ const a=JSON.parse(store.get('vt.log')||'[]'); a.push(new Date().toLocaleTimeString('ko-KR',{hour12:false})+' '+s); store.set('vt.log',JSON.stringify(a.slice(-40))); }catch(e){} }
 function autoPick(){
   if(autoNew&&has(autoNew)) return autoNew;   // 이번에 새로 연결한 마이크
@@ -225,7 +225,7 @@ function micOff(){
   cur={sig:'',stream:null,track:null};
 }
 function micError(e){
-  listening=false; setMic(); micOff(); try{rec.abort();}catch(x){}
+  listening=false; setMic(); dropRec(); micOff();
   $('msg').textContent=(e&&e.name==='NotAllowedError')
     ?'마이크 권한이 막혀 있어. 주소창 왼쪽 자물쇠 아이콘에서 마이크를 “허용”으로 바꿔줘.'
     :'마이크를 열 수 없어. 마이크 연결을 확인해줘.';
@@ -267,12 +267,71 @@ function nextFeed(why){
 function startRec(){
   if(recOn||!listening) return;
   if(feed!=='sys'&&!(cur.track&&cur.track.readyState==='live')){ cur.sig=''; applyMic(); return; }   // 마이크가 닫혀 있으면 다시 열기
+  dropRec();
+  rec=newRec();   // 끊길 때마다 인식기와 통로를 새로 만들어 붙임 (한 번 끊긴 연결을 다시 쓰면 귀가 먹는 문제 방지)
   try{
-    if(feed==='web') rec.start(dest.stream.getAudioTracks()[0]);
-    else if(feed==='raw') rec.start(cur.track);
+    if(feed==='raw'){ recTrack=cur.track.clone(); rec.start(recTrack); }
+    else if(feed==='web'){ recTrack=dest.stream.getAudioTracks()[0].clone(); rec.start(recTrack); }
     else rec.start();
     recOn=true;
   }catch(e){ log('start 실패 '+feed+' '+e.name); try{ rec.start(); recOn=true; }catch(e2){} }
+}
+function dropRec(){
+  const r=rec; rec=null; recOn=false;
+  if(r){ try{r.abort();}catch(e){} }
+  if(recTrack){ recTrack.stop(); recTrack=null; }
+}
+function newRec(){
+  const r=new SR(); r.lang='ko-KR'; r.continuous=true; r.interimResults=true;
+  r.onstart=()=>{ if(r===rec) startedAt=Date.now(); };
+  r.onresult=e=>{
+    if(r!==rec) return;
+    if(!feedOK){ feedOK=true; if(feed!=='sys') store.set('vt.feed',feed); log('인식 OK ('+feed+')'); renderSelect(); }
+    netQuick=0; if($('msg').textContent.startsWith('음성 인식은 인터넷')) $('msg').textContent='';
+    for(let i=e.resultIndex;i<e.results.length;i++){
+      const txt=e.results[i][0].transcript;
+      $('heard').textContent='들은 말: '+txt;
+      handle(txt,i);
+    }
+  };
+  r.onend=()=>{
+    if(r!==rec) return;
+    recOn=false;
+    if(recTrack){ recTrack.stop(); recTrack=null; }
+    if(!listening) return;
+    fired={};
+    if(switching){ switching=false; setTimeout(startRec,150); return; }   // 마이크·방식 교체로 끊은 것
+    if(needNext){ needNext=false; if(!nextFeed('오류')) setTimeout(startRec,300); return; }
+    if(netErr){   // 인식 서버 연결이 끊김 → 새 인식기·새 통로로 다시 연결
+      netErr=false;
+      const quick=Date.now()-startedAt<1500;
+      netQuick=quick?netQuick+1:0;
+      if(netQuick>=3) $('msg').textContent='음성 인식은 인터넷 연결이 필요해. 연결되면 자동으로 다시 들어.';
+      feedOK=false; bursts=0; feedT0=Date.now();   // 다시 붙은 뒤에도 못 알아들으면 다른 방식으로
+      setTimeout(startRec,netQuick>=3?5000:600);
+      return;
+    }
+    quickFails=(Date.now()-startedAt<1500)?quickFails+1:0;
+    if(quickFails>=3){   // 곧바로 끊기는 일이 반복되면
+      quickFails=0;
+      if(nextFeed('계속 바로 끊김')) return;
+      listening=false; setMic(); micOff();
+      $('msg').textContent='음성 인식이 계속 바로 끊겨. 🎤 버튼을 다시 눌러줘.';
+      return;
+    }
+    setTimeout(startRec,300);
+  };
+  r.onerror=e=>{
+    if(r!==rec||e.error==='aborted') return;
+    log('오류 '+e.error+' ('+feed+')');
+    if(e.error==='network'){ netErr=true; return; }
+    if(feed!=='sys'&&(e.error==='audio-capture'||e.error==='not-allowed'||e.error==='service-not-allowed')){ needNext=true; return; }   // 다른 방식으로 다시 시도
+    if(e.error==='not-allowed'||e.error==='service-not-allowed'){
+      listening=false; setMic(); dropRec(); micOff();
+      $('msg').textContent='마이크 권한이 막혀 있어. 주소창 왼쪽 자물쇠 아이콘에서 마이크를 “허용”으로 바꿔줘.';
+    }
+  };
+  return r;
 }
 function restartRec(){
   if(recOn){ switching=true; try{rec.abort();}catch(e){} } else startRec();
@@ -294,47 +353,10 @@ if(!SR||!md||!md.getUserMedia){
   $('mic').disabled=true;
   $('msg').textContent='이 브라우저는 음성 인식을 지원하지 않아. 엣지나 크롬에서 열어줘.';
 }else{
-  rec=new SR(); rec.lang='ko-KR'; rec.continuous=true; rec.interimResults=true;
-  rec.onstart=()=>{startedAt=Date.now();};
-  rec.onresult=e=>{
-    if(!feedOK){ feedOK=true; if(feed!=='sys') store.set('vt.feed',feed); log('인식 OK ('+feed+')'); renderSelect(); }
-    for(let i=e.resultIndex;i<e.results.length;i++){
-      const txt=e.results[i][0].transcript;
-      $('heard').textContent='들은 말: '+txt;
-      handle(txt,i);
-    }
-  };
-  rec.onend=()=>{
-    recOn=false;
-    if(!listening) return;
-    if(switching){ switching=false; fired={}; setTimeout(startRec,150); return; }   // 마이크·방식 교체로 끊은 것
-    if(needNext){ needNext=false; fired={}; if(!nextFeed('오류')) setTimeout(startRec,300); return; }
-    quickFails=(Date.now()-startedAt<1500)?quickFails+1:0;
-    if(quickFails>=3){   // 곧바로 끊기는 일이 반복되면
-      quickFails=0;
-      if(nextFeed('계속 바로 끊김')) return;
-      listening=false; setMic(); micOff();
-      $('msg').textContent='음성 인식이 계속 바로 끊겨. 🎤 버튼을 다시 눌러줘.';
-      return;
-    }
-    fired={};
-    setTimeout(startRec,300);
-  };
-  rec.onerror=e=>{
-    if(e.error==='aborted') return;
-    log('오류 '+e.error+' ('+feed+')');
-    if(feed!=='sys'&&(e.error==='audio-capture'||e.error==='not-allowed'||e.error==='service-not-allowed')){ needNext=true; return; }   // 다른 방식으로 다시 시도
-    if(e.error==='not-allowed'||e.error==='service-not-allowed'){
-      listening=false; setMic(); micOff();
-      $('msg').textContent='마이크 권한이 막혀 있어. 주소창 왼쪽 자물쇠 아이콘에서 마이크를 “허용”으로 바꿔줘.';
-    }else if(e.error==='network'){
-      $('msg').textContent='음성 인식은 인터넷 연결이 필요해.';
-    }
-  };
   $('mic').onclick=async()=>{
     unlock();
-    if(listening){ listening=false; setMic(); try{rec.abort();}catch(e){} micOff(); renderSelect(); return; }
-    listening=true; setMic(); $('msg').textContent=''; fired={}; quickFails=0; needNext=false;
+    if(listening){ listening=false; setMic(); dropRec(); micOff(); renderSelect(); return; }
+    listening=true; setMic(); $('msg').textContent=''; fired={}; quickFails=0; needNext=false; netErr=false; netQuick=0;
     try{ const s=await md.getUserMedia({audio:true}); s.getTracks().forEach(t=>t.stop()); }   // 권한 확인 + 마이크 이름 받기
     catch(e){ return micError(e); }
     if(!listening) return;
