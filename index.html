@@ -146,6 +146,12 @@ function autoPick(){
   const h=devices.find(d=>d.deviceId!=='default'&&isHeadset(d.label));
   return h?h.deviceId:'default';               // 이어폰·헤드셋이 있으면 그것, 없으면 기본
 }
+function concrete(id){   // '시스템 기본' → 지금 기본으로 잡힌 실제 마이크
+  if(id!=='default') return id;
+  const d=devices.find(x=>x.deviceId==='default'); if(!d) return 'default';
+  const m=devices.find(x=>x.deviceId!=='default'&&x.groupId===d.groupId&&clean(x.label)===clean(d.label))||devices.find(x=>x.deviceId!=='default'&&clean(x.label)===clean(d.label));
+  return m?m.deviceId:'default';
+}
 function want(){
   if(feed==='sys') return 'default';
   const id=pref==='auto'?autoPick():pref;
@@ -232,7 +238,7 @@ function micError(e){
 }
 async function applyOnce(){
   if(!listening) return;
-  const id=want(), sig=id+'|'+labelOf(id)+'|'+feed;
+  const id=concrete(want()), sig=id+'|'+labelOf(id)+'|'+feed;
   if(sig===cur.sig&&cur.track&&cur.track.readyState==='live'){ renderSelect(); return; }
   if(id!==lastId){ feedOK=false; lastId=id; }   // 다른 마이크로 바뀌면 인식되는지 다시 확인
   micOff();
@@ -286,6 +292,8 @@ function newRec(){
   r.onstart=()=>{ if(r===rec) startedAt=Date.now(); };
   r.onresult=e=>{
     if(r!==rec) return;
+    let any=false; for(let i=e.resultIndex;i<e.results.length;i++) if(e.results[i][0].transcript.trim()) any=true;
+    if(!any) return;   // 조용할 때 오는 빈 결과는 무시
     if(!feedOK){ feedOK=true; if(feed!=='sys') store.set('vt.feed',feed); log('인식 OK ('+feed+')'); renderSelect(); }
     netQuick=0; if($('msg').textContent.startsWith('음성 인식은 인터넷')) $('msg').textContent='';
     for(let i=e.resultIndex;i<e.results.length;i++){
