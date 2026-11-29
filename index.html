@@ -122,10 +122,11 @@ function handle(text,idx){
   else reset();
 }
 // ── 마이크 선택 ──
-// 'auto' = 새로 연결한 마이크로 바로 전환, 'default' = 시스템 기본 마이크, 그 밖 = 특정 마이크
+// 'auto' = 새로 연결한 마이크 → 이어폰·헤드셋 마이크 → 시스템 기본 순으로 자동 선택
+// 'default' = 시스템 기본 마이크, 그 밖 = 직접 고른 마이크
 const md=navigator.mediaDevices;
 const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
-let devices=[], prevIds=null, pref=store.get('vt.mic')||'auto', autoTarget=store.get('vt.auto')||'default';
+let devices=[], prevIds=null, pref=store.get('vt.mic')||'auto', autoNew=null;
 let trackOK=store.get('vt.track')!=='0';   // 이 브라우저가 '음성 인식에 쓸 마이크 지정'을 지원하는지
 let trackFailed=false;                      // 지원한다고 해 놓고 실제로 안 되면, 이번엔 기본 마이크로
 let cur={sig:'',stream:null,track:null}, busy=false, again=false;
@@ -135,9 +136,15 @@ const clean=l=>(l||'마이크').replace(/^(Default|Communications|기본값|커�
 const has=id=>devices.some(d=>d.deviceId===id);
 const labelOf=id=>{const d=devices.find(d=>d.deviceId===id);return d?clean(d.label):''};
 const hasLabels=()=>devices.some(d=>d.label);
+const isHeadset=l=>/bluetooth|hands-?free|headset|헤드셋|수화기|buds|airpods/i.test(l||'');
+function autoPick(){
+  if(autoNew&&has(autoNew)) return autoNew;   // 이번에 새로 연결한 마이크
+  const h=devices.find(d=>d.deviceId!=='default'&&isHeadset(d.label));
+  return h?h.deviceId:'default';               // 이어폰·헤드셋이 있으면 그것, 없으면 기본
+}
 function want(){
   if(!useTrack()) return 'default';
-  const id=pref==='auto'?autoTarget:pref;
+  const id=pref==='auto'?autoPick():pref;
   return has(id)?id:'default';
 }
 function renderSelect(){
@@ -167,11 +174,11 @@ async function refreshDevices(){
     const relink=(id,key)=>{ const lab=store.get(key+'Label');
       if(id&&id!=='auto'&&id!=='default'&&!has(id)&&lab){ const d=list.find(d=>d.label===lab); if(d){ store.set(key,d.deviceId); return d.deviceId; } }
       return id; };
-    pref=relink(pref,'vt.mic'); autoTarget=relink(autoTarget,'vt.auto');
+    pref=relink(pref,'vt.mic');
     const ids=list.map(d=>d.deviceId).filter(id=>id&&id!=='default');
     if(prevIds){
-      const added=list.filter(d=>d.deviceId&&d.deviceId!=='default'&&!prevIds.includes(d.deviceId));   // 새로 연결된 마이크
-      if(added.length){ const d=added[added.length-1]; autoTarget=d.deviceId; store.set('vt.auto',d.deviceId); store.set('vt.autoLabel',d.label); }
+      const added=ids.filter(id=>!prevIds.includes(id));   // 새로 연결된 마이크
+      if(added.length) autoNew=added[added.length-1];
     }
     prevIds=ids;
   }
