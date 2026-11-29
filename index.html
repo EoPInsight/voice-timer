@@ -124,14 +124,14 @@ function handle(text,idx){
 // ── 마이크 선택 ──
 // 'auto' = 새로 연결한 마이크 → 이어폰·헤드셋 마이크 → 시스템 기본 순으로 자동 선택
 // 'default' = 시스템 기본 마이크, 그 밖 = 직접 고른 마이크
-// 엣지의 음성 인식은 서버가 30~50초마다 연결을 끊고, 같은 마이크 연결을 다시 쓰면 귀가 먹는다.
-// 그래서 세션이 끝날 때마다(그리고 말소리는 들리는데 결과가 없을 때) 마이크 연결과 인식기를 통째로 새로 만든다.
+// 엣지의 음성 인식은 서버가 30~50초마다 연결을 끊는다. 그리고 ① 이미 한 번 쓴 마이크 연결이나 ② 그 복사본을 넘기면 귀가 먹는다.
+// 그래서 세션마다 '막 연 마이크 연결'을 그대로 넘기고, 세션이 끝나면(또는 말소리는 들리는데 결과가 없으면) 마이크 연결과 인식기를 통째로 새로 만든다.
 const md=navigator.mediaDevices;
 const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
 let devices=[], prevIds=null, pref=store.get('vt.mic')||'auto', autoNew=null;
 let trackOK=store.get('vt.track')!=='0';   // 이 브라우저가 '인식에 쓸 마이크 지정'을 지원하는지
-let cur={sig:'',stream:null,track:null}, busy=false, again=false;
-let recOn=false, switching=false, recTrack=null, sessN=0, sessRes=0, lastErr='', lastHeard=0, lastReset=0, quickEnds=0;
+let cur={sig:'',stream:null,track:null,used:false}, busy=false, again=false;
+let recOn=false, switching=false, sessN=0, sessRes=0, lastErr='', lastHeard=0, lastReset=0, quickEnds=0;
 let an=null, msrc=null, raf=0, buf=null, floor=.01, vT=0, sT=0, inV=false, lastT=0, bursts=0;
 const clean=l=>(l||'마이크').replace(/^(Default|Communications|기본값|커뮤니케이션)\s*-\s*/i,'').replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i,'');
 const has=id=>devices.some(d=>d.deviceId===id);
@@ -226,7 +226,7 @@ function micOff(){
   cancelAnimationFrame(raf); raf=0; lastT=0; $('lvl').style.width='0';
   if(msrc){ msrc.disconnect(); msrc=null; }
   if(cur.stream) cur.stream.getTracks().forEach(t=>t.stop());
-  cur={sig:'',stream:null,track:null};
+  cur={sig:'',stream:null,track:null,used:false};
 }
 function micError(e){
   listening=false; setMic(); dropRec(); micOff();
@@ -237,7 +237,7 @@ function micError(e){
 async function applyOnce(){
   if(!listening) return;
   const id=concrete(want()), sig=id+'|'+labelOf(id);
-  if(sig===cur.sig&&cur.track&&cur.track.readyState==='live'){ renderSelect(); return; }
+  if(sig===cur.sig&&cur.track&&cur.track.readyState==='live'&&!cur.used){ renderSelect(); return; }
   micOff();
   let s=null;
   try{ s=await md.getUserMedia({audio:id==='default'?true:{deviceId:{exact:id}}}); }
@@ -246,7 +246,7 @@ async function applyOnce(){
     else return micError(e);
   }
   if(!listening){ s.getTracks().forEach(t=>t.stop()); return; }
-  cur={sig, stream:s, track:s.getAudioTracks()[0]};
+  cur={sig, stream:s, track:s.getAudioTracks()[0], used:false};
   cur.track.onended=()=>{ cur.sig=''; refreshDevices().then(applyMic); };   // 마이크가 빠지면 다른 마이크로
   graph(s);
   renderSelect();
@@ -265,18 +265,17 @@ function resetSession(why){   // 옵션을 바꿀 때와 똑같이: 마이크 �
 }
 function startRec(){
   if(recOn||!listening) return;
-  if(trackOK&&!(cur.track&&cur.track.readyState==='live')){ cur.sig=''; applyMic(); return; }   // 마이크가 닫혀 있으면 다시 열기
+  if(trackOK&&!(cur.track&&cur.track.readyState==='live'&&!cur.used)){ cur.sig=''; applyMic(); return; }   // 막 연 마이크 연결이 아니면 새로 열기
   dropRec();
   rec=newRec(); sessN++; sessRes=0; lastErr=''; lastHeard=Date.now(); bursts=0;
   try{
-    if(trackOK){ recTrack=cur.track.clone(); rec.start(recTrack); } else rec.start();
+    if(trackOK){ cur.used=true; rec.start(cur.track); } else rec.start();   // 복사본이 아니라 막 연 연결 그대로
     recOn=true;
   }catch(e){ log('start 실패 '+e.name); try{ rec.start(); recOn=true; }catch(e2){} }
 }
 function dropRec(){
   const r=rec; rec=null; recOn=false;
   if(r){ try{r.abort();}catch(e){} }
-  if(recTrack){ recTrack.stop(); recTrack=null; }
 }
 function newRec(){
   const r=new SR(); r.lang='ko-KR'; r.continuous=true; r.interimResults=true;
@@ -298,7 +297,6 @@ function newRec(){
   r.onend=()=>{
     if(r!==rec) return;
     recOn=false;
-    if(recTrack){ recTrack.stop(); recTrack=null; }
     if(!listening) return;
     fired={};
     if(switching){ switching=false; setTimeout(startRec,150); return; }   // 새로 연결하려고 우리가 끊은 것
