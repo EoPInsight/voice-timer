@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>음성 타이머 진단</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e9eaec,#141517);--ink:light-dark(#111,#f2f2f2);--mute:light-dark(#666,#9a9a9a);--acc:#ff4f00;--ok:#1a9e55}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:17px/1.6 system-ui,"Malgun Gothic",sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px 16px;text-align:center}
+h1{font-size:22px;margin:0}
+#go{font:inherit;font-size:20px;min-height:56px;padding:0 28px;border-radius:14px;border:0;background:var(--ink);color:var(--bg);cursor:pointer}
+#now{font-size:30px;font-weight:700;min-height:44px}
+#sub{color:var(--mute);min-height:28px}
+#heard{font-size:20px;min-height:32px}
+#res{max-width:560px;text-align:left;font-size:15px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>음성 타이머 진단 (약 1분)</h1>
+<div id="sub">타이머 탭의 🎤는 꺼 주세요. 버튼을 누르고, 끝날 때까지 <b>2초마다 “시작”</b>이라고 계속 말해 주세요.</div>
+<button id="go">진단 시작</button>
+<div id="now"></div>
+<div id="heard"></div>
+<div id="res"></div>
+<script>
+{
+const $=id=>document.getElementById(id);
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+const oldRec=new SR();   // 페이지를 열 때 미리 만든 인식기 (예전 방식)
+const md=navigator.mediaDevices;
+let budsId=null, budsLabel='';
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function pickMic(){
+  const l=(await md.enumerateDevices()).filter(d=>d.kind==='audioinput'&&d.deviceId!=='default'&&d.deviceId!=='communications');
+  const b=l.find(d=>/buds|hands-?free|bluetooth|헤드셋|수화기/i.test(d.label))||l[0];
+  budsId=b?b.deviceId:null; budsLabel=b?b.label:'(기본)';
+}
+const open=(extra)=>md.getUserMedia({audio:Object.assign(budsId?{deviceId:{exact:budsId}}:{},extra||{})});
+const VARIANTS=[
+  ['A','새 인식기 + 막 연 마이크 그대로', async()=>{ const s=await open(); const r=new SR(); return {r,arg:s.getAudioTracks()[0],streams:[s]}; }],
+  ['B','미리 만든 인식기 + 막 연 마이크 그대로', async()=>{ const s=await open(); return {r:oldRec,arg:s.getAudioTracks()[0],streams:[s]}; }],
+  ['C','새 인식기 + 오디오 처리기 경유', async()=>{ const s=await open(); const ac=new AudioContext(); await ac.resume(); const d=ac.createMediaStreamDestination(); ac.createMediaStreamSource(s).connect(d); return {r:new SR(),arg:d.stream.getAudioTracks()[0],streams:[s],ac}; }],
+  ['D','새 인식기 + 소리 보정 끈 마이크', async()=>{ const s=await open({echoCancellation:false,noiseSuppression:false,autoGainControl:false}); return {r:new SR(),arg:s.getAudioTracks()[0],streams:[s]}; }],
+  ['E','시스템 기본 마이크 (지정 안 함)', async()=>({r:new SR(),arg:undefined,streams:[]})],
+  ['F','새 인식기 + 마이크 그대로 + 막대용 연결 함께', async()=>{ const s=await open(); const ac=new AudioContext(); await ac.resume(); const an=ac.createAnalyser(); ac.createMediaStreamSource(s).connect(an); return {r:new SR(),arg:s.getAudioTracks()[0],streams:[s],ac}; }],
+];
+const out=[];
+async function runOne([key,name,make],i){
+  const row={key,name,results:[],events:[],first:null};
+  let ctx=null;
+  try{ ctx=await make(); }catch(e){ row.events.push('준비 실패 '+e.name); out.push(row); return; }
+  const r=ctx.r; r.lang='ko-KR'; r.continuous=true; r.interimResults=true;
+  const t0=Date.now(), at=()=>((Date.now()-t0)/1000).toFixed(1)+'s';
+  r.onstart=()=>row.events.push('start '+at()); r.onaudiostart=()=>row.events.push('audio '+at());
+  r.onspeechstart=()=>row.events.push('speech '+at());
+  r.onerror=e=>row.events.push('오류 '+e.error+' '+at()); r.onend=()=>row.events.push('end '+at());
+  r.onresult=e=>{ for(let k=e.resultIndex;k<e.results.length;k++){ const t=e.results[k][0].transcript.trim(); if(!t) continue; if(row.first===null) row.first=at(); if(e.results[k].isFinal) row.results.push(t); $('heard').textContent='들은 말: '+t; } };
+  try{ ctx.arg?r.start(ctx.arg):r.start(); }catch(e){ row.events.push('start 실패 '+e.name); }
+  for(let s=9;s>0;s--){ $('now').textContent=`${i+1}/${VARIANTS.length} — “시작”이라고 계속 말해줘 (${s}초)`; await sleep(1000); }
+  try{ r.abort(); }catch(e){}
+  await sleep(400);
+  ctx.streams.forEach(s=>s.getTracks().forEach(t=>t.stop())); if(ctx.ac) ctx.ac.close();
+  r.onresult=r.onerror=r.onend=r.onstart=r.onaudiostart=r.onspeechstart=null;
+  out.push(row);
+  $('heard').textContent='';
+  await sleep(800);
+}
+$('go').onclick=async()=>{
+  $('go').disabled=true; $('res').textContent='';
+  try{ (await md.getUserMedia({audio:true})).getTracks().forEach(t=>t.stop()); }catch(e){ $('now').textContent='마이크 권한이 필요해요'; return; }
+  await pickMic();
+  for(let i=0;i<VARIANTS.length;i++) await runOne(VARIANTS[i],i);
+  $('now').textContent='끝! 이제 채팅으로 돌아가도 돼요.';
+  const text='마이크: '+budsLabel+'\n'+out.map(r=>`${r.key}. ${r.name}\n   인식 ${r.results.length}번${r.first?' (첫 인식 '+r.first+')':''} | ${r.events.join(', ')}`).join('\n');
+  $('res').textContent=text;
+  try{ localStorage.setItem('vt.diag',JSON.stringify({at:new Date().toLocaleString('ko-KR'),mic:budsLabel,rows:out})); }catch(e){}
+  $('go').disabled=false;
+};
+}
+</script>
+</body>
+</html>
